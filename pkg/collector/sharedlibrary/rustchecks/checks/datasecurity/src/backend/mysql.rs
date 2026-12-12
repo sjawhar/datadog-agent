@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Column, Conn, OptsBuilder, Row, Value};
+use mysql_async::{Column, Conn, DriverError, Error, OptsBuilder, Row, SslOpts, Value};
 
 use crate::backend::{ScanData, ScanEngine, ScannedColumn};
-use crate::config::SubTask;
+use crate::config::{SslMode, SubTask};
 
 mod error;
 mod text;
@@ -105,10 +105,19 @@ async fn bounded<T>(
 /// Opens a mysql connection for the sub task and sets up its session.
 async fn connect(sub_task: &SubTask) -> Result<Conn> {
     let opts = connection_opts(sub_task)?;
-    let mut conn = open(&opts, sub_task)
-        .await
-        .map_err(MysqlError::from)
-        .context("connecting to mysql")?;
+    let mut conn = match open(&opts, sub_task).await {
+        // The crate has no opportunistic mode: `ssl_opts` always requires TLS. For `allow` and
+        // `prefer` reconnect in clear when the server doesn't offer TLS. The crate fails before
+        // sending credentials.
+        Err(Error::Driver(DriverError::NoClientSslFlagFromServer))
+            if matches!(sub_task.connection.ssl, SslMode::Allow | SslMode::Prefer) =>
+        {
+            open(&opts.clone().ssl_opts(None::<SslOpts>), sub_task).await
+        }
+        result => result,
+    }
+    .map_err(MysqlError::from)
+    .context("connecting to mysql")?;
     for statement in init_statements(sub_task.timeout) {
         let result = bounded(
             sub_task.timeout + CLIENT_TIMEOUT_MARGIN,
@@ -221,7 +230,7 @@ fn scanned_columns(columns: &[Column]) -> (Vec<usize>, Vec<ScannedColumn>) {
 mod tests {
     use std::net::TcpListener;
 
-    use mysql_async::{Error, Opts, ServerError};
+    use mysql_async::{Opts, ServerError};
 
     use super::*;
     use crate::config::Connection;
